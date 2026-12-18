@@ -324,6 +324,9 @@ header.navbar nav a{white-space:nowrap;flex:none}
 
 <!-- ============ APP AUTENTICADO ============ -->
 <div id="screen-app">
+  <!-- Faixa de conexao do Digisac caida (04/12/2026). Fica acima do menu,
+       no fluxo normal: nao cobre nada e aparece em qualquer tela do portal. -->
+  <div id="conexao-bar" style="display:none"></div>
   <header class="navbar">
     <div style="display:flex;align-items:center;gap:22px">
       <img onclick="goHome()" src="assets/srg-logo-light.png" alt="SRG Tecnologia" style="height:36px;width:auto;cursor:pointer">
@@ -694,6 +697,12 @@ header.navbar nav a{white-space:nowrap;flex:none}
 
       <!-- Aviso de espaço dos prints de retorno no R2 (só a partir de 70%). -->
       <div id="gestor-alerta-anexos" style="display:none;margin:14px 0 0"></div>
+
+      <!-- Chamados repetidos na planilha + linha arquivada que alguem editou. -->
+      <div id="gestor-alerta-duplicados" style="display:none;margin:14px 0 0"></div>
+
+      <!-- Chamados provisórios: enviados à Meta, ainda sem linha na planilha. -->
+      <div id="gestor-provisorios" style="display:none;margin:14px 0 0"></div>
 
       <div class="glass" style="padding:24px 26px;margin:20px 0 26px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -3801,6 +3810,13 @@ async function getChamados({ forcar=false } = {}) {
   // 05/11/2026: chamado provisorio (criado pelo portal enquanto a Meta nao lanca
   // na planilha) NAO entra em KPI/SLA/graficos/listas do gestor -- senao conta duas
   // vezes quando o chamado real chegar. Ele aparece so em "Meus chamados" (cliente).
+  // 24/11/2026: os provisórios ficam de fora dos KPIs (senão contam duas
+  // vezes quando o chamado real chega da planilha), mas o gestor precisa
+  // enxergar que eles existem — vão numa seção própria logo abaixo.
+  gestorProvisorios = (d.chamados || []).filter(row => row.provisorio).map(row => ({
+    idInterno: row.id_interno, cliente: row.cliente, protocolo: row.protocolo,
+    solicitante: row.solicitante, criadoEm: row.created_at,
+  }));
   gestorChamadosCache = (d.chamados || []).filter(row => !row.provisorio).map(row => {
     const status = row.status || 'Em Andamento';
     const dataAbertura = row.data_abertura || row.created_at;
@@ -5126,6 +5142,98 @@ function gestorPopularSelects() {
   if (selAtd) selAtd.innerHTML = buildOptions(atendentes, gestorState.atendente, gestorState.atendenteSearch);
 }
 
+// ---- Chamados repetidos na planilha (19/11/2026) ----
+// Depois do incidente de 19/11 (um bloco de ~215 linhas colado com +281 de
+// deslocamento virou 210 chamados duplicados, e ninguém viu por 3 semanas),
+// o painel passa a mostrar o que estiver repetido AGORA. Cópia exata o sync
+// já barra sozinho; aqui ficam as que precisam de decisão humana, porque o
+// sistema não tem como saber qual das duas linhas é a certa.
+let gestorProvisorios = [];
+// Chamados que a equipe mandou pro grupo da Meta e que ela ainda não lançou
+// na planilha. Não entram nos números (o chamado real vem depois com o mesmo
+// protocolo e o Worker arquiva o provisório), mas o gestor precisa ver que
+// estão lá — foi o que faltou em 24/11, quando o Sérgio procurou um deles
+// no painel e não achou.
+function gestorRenderProvisorios() {
+  const el = document.getElementById('gestor-provisorios');
+  if (!el || !dgEhEquipe()) return;
+  const lista = gestorProvisorios || [];
+  if (!lista.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const linhas = lista.slice(0, 15).map(p => {
+    const h = p.criadoEm ? Math.floor((Date.now() - Date.parse(p.criadoEm)) / 3600000) : null;
+    const tempo = h === null ? '' : (h >= 24 ? `há ${Math.floor(h / 24)} dia${h >= 48 ? 's' : ''}` : `há ${h}h`);
+    const velho = h !== null && h >= 24;
+    return `<div style="margin-top:6px;font:500 12.5px Manrope;color:#c9bbe8">${escTxt(p.cliente || '—')}
+      <span style="color:#9a8ec4">· protocolo ${escTxt(p.protocolo || '—')}${p.solicitante ? ' · ' + escTxt(p.solicitante) : ''}${tempo ? ' · ' : ''}</span><span style="color:${velho ? '#f2b84b' : '#9a8ec4'}">${tempo}</span></div>`;
+  }).join('');
+  el.style.display = 'block';
+  el.innerHTML = `<div style="padding:16px 20px;border-radius:16px;background:rgba(169,139,240,.1);border:1.5px solid rgba(169,139,240,.38)">
+    <div style="font:700 13.5px Manrope;color:#d6c8fb">⏳ ${lista.length} chamado${lista.length === 1 ? '' : 's'} enviado${lista.length === 1 ? '' : 's'} à Meta, aguardando o registro na planilha</div>
+    <div style="margin-top:4px;font:500 11.5px Manrope;color:#9a8ec4">O cliente já vê esses chamados. Eles não entram nos números do painel até a Meta lançar na planilha — aí o chamado real aparece e o provisório sai de cena sozinho.</div>
+    ${linhas}${lista.length > 15 ? `<div style="margin-top:6px;font:500 11.5px Manrope;color:#9a8ec4">… e mais ${lista.length - 15}</div>` : ''}
+  </div>`;
+}
+let gestorDupCache = null, gestorDupQuando = 0;
+async function gestorRenderDuplicados(forcar) {
+  const el = document.getElementById('gestor-alerta-duplicados');
+  if (!el || !dgEhEquipe()) return;
+  if (forcar || !gestorDupCache || Date.now() - gestorDupQuando > 10 * 60 * 1000) {
+    try {
+      const d = await fetch(`${PROXY}/d1/duplicados`, { headers: authD1() }).then(r => r.json());
+      if (!d.ok) return;
+      gestorDupCache = d; gestorDupQuando = Date.now();
+    } catch (e) { return; }
+  }
+  const d = gestorDupCache;
+  const grupos = d.grupos || [], editados = d.editados || [];
+  const aviso = d.avisoSync && d.avisoSync.copias > 0 && (Date.now() - Date.parse(d.avisoSync.criado_em || 0)) < 36 * 3600 * 1000 ? d.avisoSync : null;
+  if (!grupos.length && !editados.length && !aviso) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const podeArquivar = currentUser && (currentUser.role === 'admin' || currentUser.gestor);
+  const blocos = [];
+  if (editados.length) {
+    blocos.push(`<div style="margin-bottom:${grupos.length ? 12 : 0}px">
+      <div style="font:700 13.5px Manrope;color:#f0c4c4">🔴 ${editados.length} linha${editados.length===1?'':'s'} arquivada${editados.length===1?'':'s'} foi editada na planilha</div>
+      <div style="margin-top:4px;font:500 11.5px Manrope;color:#d3a9a9">Se alguém reaproveitou uma linha arquivada pra lançar chamado novo, ele não aparece no portal. Reative para voltar a contar.</div>
+      ${editados.map(e => `<div style="margin-top:6px;font:500 12.5px Manrope;color:#e8d4d4">${escTxt(e.id_interno)} · ${escTxt(e.cliente || '')} · ${escTxt(e.status || '')}
+        ${podeArquivar ? `<a href="#" onclick="gestorDupArquivar('${acEsc(e.id_interno)}',1);return false" style="color:#8fe0b0;margin-left:6px">reativar</a>` : ''}</div>`).join('')}
+    </div>`);
+  }
+  if (grupos.length) {
+    const n = grupos.reduce((t, g) => t + g.qtd - 1, 0);
+    blocos.push(`<div>
+      <div style="font:700 13.5px Manrope;color:#f2cf94">⚠️ ${n} chamado${n===1?'':'s'} repetido${n===1?'':'s'} na planilha (${grupos.length} caso${grupos.length===1?'':'s'})</div>
+      <div style="margin-top:4px;font:500 11.5px Manrope;color:#cdb188">Mesmo cliente, data e ticket em mais de uma linha. Confira qual é a boa e arquive a outra — arquivar não apaga, só tira do portal e dos números.</div>
+      ${grupos.slice(0, 12).map(g => `<div style="margin-top:9px;padding:9px 12px;border-radius:10px;background:rgba(255,255,255,.04)">
+        <div style="font:600 12.5px Manrope;color:#e4ddcc">${escTxt(g.cliente || '—')}${g.ticket ? ' · TK ' + escTxt(g.ticket) : ''}${g.dataAbertura ? ' · ' + escTxt(g.dataAbertura) : ''}</div>
+        ${g.linhas.map(l => `<div style="margin-top:4px;font:500 12px Manrope;color:#bcae94">${escTxt(l.idInterno)} · ${escTxt(l.status || '')}${l.atualizadoEm ? ' · atualizado ' + fmtDate(l.atualizadoEm) : ''}
+          ${podeArquivar ? `<a href="#" onclick="gestorDupArquivar('${acEsc(l.idInterno)}',0);return false" style="color:#e2a0a0;margin-left:6px">arquivar</a>` : ''}</div>`).join('')}
+      </div>`).join('')}
+      ${grupos.length > 12 ? `<div style="margin-top:7px;font:500 11.5px Manrope;color:#9a8b70">… e mais ${grupos.length - 12} caso(s)</div>` : ''}
+    </div>`);
+  }
+  if (aviso) {
+    blocos.push(`<div style="margin-top:${blocos.length ? 12 : 0}px;font:500 11.5px Manrope;color:#9fb6d0">ℹ️ O sync barrou ${aviso.copias} linha(s) por serem cópia exata de outra na última execução — isso é esperado enquanto o bloco duplicado seguir na planilha.</div>`);
+  }
+  const forte = editados.length > 0;
+  el.style.display = 'block';
+  el.innerHTML = `<div style="padding:16px 20px;border-radius:16px;background:${forte ? 'rgba(226,154,154,.11)' : 'rgba(242,184,75,.1)'};border:1.5px solid ${forte ? 'rgba(226,154,154,.42)' : 'rgba(242,184,75,.38)'}">${blocos.join('')}</div>`;
+}
+async function gestorDupArquivar(idInterno, desarquivar) {
+  const txt = desarquivar ? 'Reativar' : 'Arquivar';
+  if (!confirm(`${txt} o chamado ${idInterno}?` + (desarquivar ? '' : '\n\nEle sai do portal e dos números. Dá pra reativar depois.'))) return;
+  try {
+    const d = await fetch(`${PROXY}/d1/arquivar-chamado`, {
+      method: 'POST', headers: authD1({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ id_interno: idInterno, desarquivar: !!desarquivar }),
+    }).then(r => r.json());
+    if (!d.ok) { alert('Não deu: ' + (d.error || 'erro')); return; }
+    gestorChamadosCache = null;
+    await gestorRenderDuplicados(true);
+    gestorRenderTudo();
+    mostrarAvisoTopo(`${idInterno} ${desarquivar ? 'reativado' : 'arquivado'}.`);
+  } catch (e) { alert('Não deu: ' + e.message); }
+}
+
 // ---- Espaço dos anexos de retorno no R2 (12/11/2026) ----
 // O free tier é 10 GB/mês. Passar disso não derruba nada -- a Cloudflare
 // cobra ~US$ 0,015 por GB/mês a mais --, mas ninguém gosta de cobrança
@@ -6225,6 +6333,8 @@ function gestorRenderTudo() {
   gestorPopularSelects();
   gestorRenderCrumbs();
   gestorRenderAnexosUso();
+  gestorRenderDuplicados();
+  gestorRenderProvisorios();
 
   // Contador ao lado do checkbox "Incluir chamados sem Ticket Meta" --
   // mostra quantos estao escondidos AGORA dentro do PERIODO selecionado
@@ -6838,6 +6948,7 @@ async function atendCarregar(primeira) {
     atendState.presenca = d.presenca || [];
     atendState.temAliases = !!d.temAliases;
     atendState.admin = !!d.admin;
+    try { conexaoAplicar(d.conexao); } catch (e) { console.warn('[conexao]', e); }
     atendState.offset = d.agora ? (Date.parse(d.agora) - Date.now()) : 0; // antes das notificacoes (relogio do PC errado)
     try { atendNotifProcessar(atendState.dados); } catch (e) { console.warn('[notif]', e); }
     atendState.erro = '';
@@ -7733,6 +7844,52 @@ function atendNotifParar() {
   atendNotif.timer = null; atendNotif.base = false; atendNotif.prev = {};
   document.title = atendNotif.tituloOrig;
 }
+// ---- Conexao do Digisac com o WhatsApp (04/12/2026) ----
+// Em 04/12 a conexao caiu e a equipe so viu 1 HORA depois, abrindo o Digisac.
+// O estado vem junto da lista de atendimentos (que o portal ja busca de 8 em
+// 8s na tela e de 15 em 15s em segundo plano), entao a queda aparece em ~1 min
+// mesmo com o portal numa aba escondida. O aviso se repete a cada 15 min
+// enquanto estiver caido -- e isso que impede a hora de silencio.
+const CONEXAO_REAVISO_MIN = 15;
+let conexaoUlt = { ok: null, avisadoEm: 0 };
+function conexaoAplicar(c) {
+  const bar = document.getElementById('conexao-bar');
+  if (!c || typeof c.ok !== 'boolean') return;
+  const caiu = !c.ok;
+  const mudou = conexaoUlt.ok !== null && conexaoUlt.ok !== c.ok;
+  const primeira = conexaoUlt.ok === null;
+  // Desde quando: usado no texto da faixa e do aviso.
+  const minutos = c.desde ? Math.max(0, Math.floor((Date.now() - Date.parse(c.desde)) / 60000)) : 0;
+  const tempo = minutos >= 60 ? `há ${Math.floor(minutos / 60)}h${String(minutos % 60).padStart(2, '0')}` : `há ${minutos} min`;
+  if (bar) {
+    if (caiu) {
+      bar.style.display = 'block';
+      bar.innerHTML = `<div style="padding:11px 22px;background:rgba(226,80,74,.16);border-bottom:2px solid rgba(226,80,74,.6);display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <span style="font:800 13px Manrope;color:#ffb3ae">🔴 O Digisac perdeu a conexão com o WhatsApp ${escTxt(tempo)}</span>
+        <span style="font:500 11.5px Manrope;color:#e3a9a6">Mensagem enviada pelo portal não chega no cliente. Estado: ${escTxt(c.estado || '—')}${c.erro ? ' · ' + escTxt(String(c.erro).slice(0, 80)) : ''}</span>
+        <a href="https://app.digisac.chat" target="_blank" rel="noopener" style="font:700 11.5px Manrope;color:#ffd9d7;margin-left:auto">abrir o Digisac →</a>
+      </div>`;
+    } else {
+      bar.style.display = 'none'; bar.innerHTML = '';
+    }
+  }
+  // Aviso: na mudanca, e de novo a cada 15 min enquanto nao voltar.
+  const agora = Date.now();
+  const devoAvisar = caiu && (mudou || (!primeira && agora - conexaoUlt.avisadoEm > CONEXAO_REAVISO_MIN * 60000));
+  if (devoAvisar) {
+    conexaoUlt.avisadoEm = agora;
+    try {
+      atendNotifMostrar([{ id: null, titulo: '🔴 Digisac sem conexão com o WhatsApp',
+        corpo: `Caiu ${tempo}. Mensagem enviada pelo portal não chega no cliente.` }], atendNotifPrefs());
+    } catch (e) {}
+  }
+  if (mudou && !caiu) {
+    conexaoUlt.avisadoEm = 0;
+    try { atendNotifMostrar([{ id: null, titulo: '🟢 Digisac reconectado', corpo: 'A conexão com o WhatsApp voltou.' }], atendNotifPrefs()); } catch (e) {}
+  }
+  conexaoUlt.ok = c.ok;
+}
+
 // Chamado pelo atendCarregar a cada leitura nova da lista.
 function atendNotifProcessar(lista) {
   const prefs = atendNotifPrefs();
